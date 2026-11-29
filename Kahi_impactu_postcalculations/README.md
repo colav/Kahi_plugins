@@ -91,6 +91,13 @@ Notes:
   cannot route; a DOI with nothing left after that is skipped. Works sharing an id get `-000`, `-001`... `works` is rewritten with `$out`,
   which needs free disk for a second copy of `works` while it runs. The step
   is skipped when no work has an ObjectId `_id`.
+- Then every source gets a persistent `_id`: its ISSN-L, ISSN (with eISSN
+  and pISSN), OpenAlex, Scimago, ScienTI, Publindex or DSpace id, in that
+  order, or its ObjectId as text when it has none. Sources sharing an id get
+  `-000`, `-001`... Each release starts from the previous database, so the
+  ids that change (new sources, or a source that gains an id or starts or
+  stops sharing one) are remapped in `works.source.id`. `sources` is
+  rewritten with `$out`; a rerun finishes an interrupted run.
 - Type rules come from the shared catalog JSON bundled by
   `Kahi_impactu_type_catalog==0.1.0`.
 
