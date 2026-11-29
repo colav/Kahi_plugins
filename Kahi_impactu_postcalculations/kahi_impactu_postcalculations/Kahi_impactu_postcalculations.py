@@ -22,6 +22,7 @@ from kahi_impactu_postcalculations.person_persistent_ids import (
     recover_person_id_migration,
 )
 from kahi_impactu_postcalculations.work_persistent_ids import set_work_persistent_ids
+from kahi_impactu_postcalculations.sources_persistent_id import set_source_persistent_ids
 from kahi_impactu_type_catalog import get_impactu_catalog
 import requests
 from itertools import islice
@@ -350,6 +351,12 @@ class Kahi_impactu_postcalculations(KahiBase):
         print("INFO: Setting up persistent ids for works")
         for source, count in set_work_persistent_ids(db).items():
             print(f"INFO: works with persistent id from {source}: {count}")
+
+        # Before denormalize, which joins works and sources on works.source.id.
+        print("INFO: Setting up persistent ids for sources")
+        for source, count in set_source_persistent_ids(db).items():
+            print(f"INFO: sources with persistent id from {source}: {count['sources']} "
+                  f"({count['with_suffix']} with suffix)")
 
         if self.denormalization_enabled:
             print(f"INFO: Denormalizing data in {self.database_name}")
