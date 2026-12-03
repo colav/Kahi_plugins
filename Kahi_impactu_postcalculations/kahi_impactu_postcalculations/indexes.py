@@ -160,3 +160,9 @@ def create_indexes(db):
     db["sources"].create_index({"publication_time_weeks": 1})
     db["sources"].create_index({"licenses.type": 1})
     db["sources"].create_index({"topics.id": 1})
+
+    # =========================================================
+    # PATENTS COLLECTION
+    # =========================================================
+    # --- By applicants.id (institution research/patents also counts the patents it holds) ---
+    db["patents"].create_index({"applicants.id": 1})
