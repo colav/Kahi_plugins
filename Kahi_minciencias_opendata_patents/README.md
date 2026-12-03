@@ -9,6 +9,15 @@ The source release must include exactly `works`, `projects`, `patents`, `events`
 and retain the audited document count. `release_name` must be immutable and
 explicit in snapshot mode. Legacy mode reads `gruplac_production_data`.
 
+Since Yuku `scienti-entity-normalizer-v7` each patent also carries
+`applicants` (CvLAC applicant, GrupLAC holder), `date_filed`/`year_filed`
+(CvLAC presentation date), `jurisdiction` (ISO code of the office country),
+the registration number in `external_ids` and the declared CvLAC institution as
+author affiliation evidence. Applicant and institution names are resolved
+against `affiliations` (exact name, legal suffix, Lens abbreviations, Colombian
+candidate, campus/acronym/address tails, several institutions in one name); a
+name without exactly one match keeps `id: null` and is never created.
+
 ## Usage
 
 ```yaml

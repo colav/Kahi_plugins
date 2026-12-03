@@ -198,3 +198,89 @@ def test_explicit_legacy_mode_uses_gruplac_production(monkeypatch):
     monkeypatch.setattr(legacy_module, "Kahi_minciencias_opendata_patents", DummyLegacy)
     assert Plugin(config(source_mode="legacy")).run() == "legacy"
     assert captured["collection_name"] == "gruplac_production_data"
+
+
+def v2_patent_snapshot():
+    patent = patent_snapshot()
+    patent["authors"][0]["affiliations"].append({"name": "UNIVERSIDAD INDUSTRIAL DE SANTANDER"})
+    patent["applicants"] = [
+        {"name": "Universidad Industrial de Santander - Ecopetrol S.A",
+         "source": "minciencias", "provenance": "cvlac"},
+        {"name": "Bouygues Telecom", "source": "minciencias", "provenance": "cvlac"},
+        {"name": "Nombre fuente", "source": "minciencias", "provenance": "cvlac",
+         "type": "person"},
+    ]
+    patent["date_filed"], patent["year_filed"] = 1413867600, 2014
+    patent["jurisdiction"] = "CO"
+    patent["external_ids"].append({
+        "provenance": "minciencias", "source": "registration_number",
+        "id": "13-095397-00000-0000",
+    })
+    return patent
+
+
+def add_institutions(target):
+    target.affiliations.insert_many([{
+        "_id": "00xc1d948",
+        "names": [{"lang": "es", "name": "Universidad Industrial de Santander"}],
+        "types": [{"source": "ror", "type": "education"}],
+        "addresses": [{"country_code": "CO", "city": "Bucaramanga"}],
+    }, {
+        "_id": "05gsrh908", "names": [{"lang": "en", "name": "Ecopetrol (Colombia)"}],
+        "types": [{"source": "ror", "type": "company"}],
+        "addresses": [{"country_code": "CO", "city": "Bogotá"}],
+    }])
+
+
+def test_v2_snapshot_resolves_applicants_and_declared_institution(monkeypatch):
+    target, _ = prepare(monkeypatch, patents=[v2_patent_snapshot()])
+    add_institutions(target)
+
+    Plugin(config()).run()
+    patent = target.patents.find_one({"_id": "patent-1"})
+
+    assert [(item["id"], item["name"], item["provenance"]) for item in patent["applicants"]] == [
+        ("00xc1d948", "Universidad Industrial de Santander", "cvlac"),
+        ("05gsrh908", "Ecopetrol (Colombia)", "cvlac"),
+        (None, "Bouygues Telecom", "cvlac"),
+        (None, "Nombre fuente", "cvlac"),
+    ]
+    assert patent["applicants"][0]["types"] == [{"source": "ror", "type": "education"}]
+    assert patent["applicants"][3]["types"] == [{"source": "minciencias", "type": "person"}]
+    assert (patent["date_filed"], patent["year_filed"], patent["jurisdiction"]) == (
+        1413867600, 2014, "CO"
+    )
+    assert {"provenance": "minciencias", "source": "registration_number",
+            "id": "13-095397-00000-0000"} in patent["external_ids"]
+    assert [item["id"] for item in patent["authors"][0]["affiliations"]] == [
+        "group-canonical", "00xc1d948"
+    ]
+    assert set(patent) == {"_id"} | set(Plugin.empty_patent(None))
+
+
+def test_v1_snapshot_gets_empty_contract_fields(monkeypatch):
+    target, _ = prepare(monkeypatch)
+    Plugin(config()).run()
+    patent = target.patents.find_one({"_id": "patent-1"})
+    assert patent["applicants"] == []
+    assert patent["date_filed"] is None and patent["jurisdiction"] is None
+
+
+def test_reimport_keeps_existing_dates_and_adds_applicants(monkeypatch):
+    target, _ = prepare(monkeypatch, patents=[v2_patent_snapshot()])
+    add_institutions(target)
+    Plugin(config()).run()
+    lens_applicant = {"id": "lens-only", "name": "Otra", "types": [], "source": "lens",
+                      "provenance": "lens"}
+    target.patents.update_one({"_id": "patent-1"}, {
+        "$set": {"date_filed": 1365742800, "year_filed": 2013},
+        "$push": {"applicants": lens_applicant},
+    })
+    target.minciencias_opendata_patents_runs.delete_many({})
+
+    Plugin(config()).run()
+    patent = target.patents.find_one({"_id": "patent-1"})
+
+    assert (patent["date_filed"], patent["year_filed"]) == (1365742800, 2013)
+    assert lens_applicant in patent["applicants"]
+    assert len(patent["applicants"]) == 5

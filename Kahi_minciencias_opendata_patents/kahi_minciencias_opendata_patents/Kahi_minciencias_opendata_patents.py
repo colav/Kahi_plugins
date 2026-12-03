@@ -7,6 +7,9 @@ from time import time
 from unicodedata import normalize as unicode_normalize
 
 from kahi.KahiBase import KahiBase
+from kahi_impactu_utils.AffiliationNames import (
+    AffiliationNameResolver, applicant_entries, merge_applicants,
+)
 from kahi_impactu_utils.Mongo import order_document
 from pymongo import MongoClient, ReplaceOne, TEXT
 
@@ -19,6 +22,10 @@ PATENT_FIELDS = {
     "titles", "updated", "types", "external_ids", "external_urls",
     "author_count", "authors", "ranking", "groups",
 }
+# Published by Yuku since scienti-entity-normalizer-v7; optional so that older
+# snapshots keep importing (their patents get the empty template values).
+PATENT_CONTRACT_FIELDS = {"applicants", "date_filed", "year_filed", "jurisdiction"}
+PATENT_SCALAR_FIELDS = ("date_filed", "year_filed", "jurisdiction")
 SOURCE_ONLY_FIELDS = {"source_metadata"}
 LIST_FIELDS = {
     "titles", "updated", "types", "external_ids", "external_urls", "ranking",
@@ -105,6 +112,7 @@ class Kahi_minciencias_opendata_patents(KahiBase):
         )]
         self._configure_snapshot(source_config)
         self.run_id = "patents:{}".format(self.release_name)
+        self.names = None
 
     def _configure_snapshot(self, source_config):
         release_name = str(source_config.get("release_name") or "")
@@ -153,7 +161,9 @@ class Kahi_minciencias_opendata_patents(KahiBase):
         fields = set(document)
         if (
             PATENT_FIELDS - fields
-            or fields - ({"_id"} | PATENT_FIELDS | SOURCE_ONLY_FIELDS)
+            or fields - (
+                {"_id"} | PATENT_FIELDS | PATENT_CONTRACT_FIELDS | SOURCE_ONLY_FIELDS
+            )
         ):
             raise RuntimeError("patent snapshot does not follow the Kahi schema")
 
@@ -296,6 +306,14 @@ class Kahi_minciencias_opendata_patents(KahiBase):
             "types": deepcopy(group.get("types", [])),
         }
 
+    @staticmethod
+    def _named_affiliation(affiliation, person=None):
+        if person:
+            for item in person.get("affiliations", []):
+                if item.get("id") == affiliation["id"]:
+                    return deepcopy(item)
+        return deepcopy(affiliation)
+
     def _resolve_author(self, source, people, groups):
         code = str(source.get("id") or "")
         person = people.get(code) if code else None
@@ -312,6 +330,14 @@ class Kahi_minciencias_opendata_patents(KahiBase):
                 append_unique(
                     output["affiliations"], self._group_affiliation(group, person)
                 )
+            elif evidence.get("name") and self.names is not None:
+                # Declared institution (CvLAC "Institución"): kept only when it
+                # resolves to one affiliation, never created from the name.
+                for affiliation in self.names.resolve(evidence["name"]).affiliations:
+                    append_unique(
+                        output["affiliations"],
+                        self._named_affiliation(affiliation, person),
+                    )
         return output
 
     def _patent(self, source, people, groups):
@@ -336,6 +362,10 @@ class Kahi_minciencias_opendata_patents(KahiBase):
             }
             for group in source.get("groups", [])
         ]
+        output["applicants"] = (
+            applicant_entries(source.get("applicants"), self.names)
+            if self.names is not None else []
+        )
         return output
 
     @staticmethod
@@ -373,6 +403,12 @@ class Kahi_minciencias_opendata_patents(KahiBase):
                 groups_output.append(deepcopy(group))
                 group_ids.add(group.get("id"))
         output["author_count"] = len(authors)
+        output["applicants"] = merge_applicants(
+            output.get("applicants"), incoming.get("applicants")
+        )
+        for field in PATENT_SCALAR_FIELDS:
+            if output.get(field) is None:
+                output[field] = incoming.get(field)
         return order_document(output, self.empty_patent())
 
     @staticmethod
@@ -402,6 +438,8 @@ class Kahi_minciencias_opendata_patents(KahiBase):
         self._bulk_replace(self.collection, output)
 
     def process_snapshot(self, previous):
+        if self.names is None:
+            self.names = AffiliationNameResolver.from_collection(self.db["affiliations"])
         counters = deepcopy(previous.get("counters") or {
             "processed": 0, "inserted": 0, "updated": 0,
         })

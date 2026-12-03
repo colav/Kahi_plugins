@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.4-beta - 2026-12-03
+
+- Import the patent fields Yuku publishes since `scienti-entity-normalizer-v7`
+  (optional, older snapshots still import with empty values): `applicants`
+  resolved against `affiliations` with `kahi_impactu_utils.AffiliationNames`
+  (`{id, name, types, source, provenance}`; `id: null` for people and names
+  without one matching affiliation), `date_filed`, `year_filed`,
+  `jurisdiction` and the registration number in `external_ids`.
+- Resolve the declared CvLAC institution of an author (`{"name": ...}` evidence)
+  to one affiliation; unresolved names are dropped, never created.
+- Re-imports keep existing dates and jurisdiction (Lens may have set them) and
+  add applicants without duplicating a resolved institution.
+- Requires `kahi>=0.1.8` and `kahi_impactu_utils>=0.1.12`.
+
 ## 0.1.3-beta - 2026-11-14
 
 - Build snapshot documents from the full Kahi 0.1.5 patent template: fields
