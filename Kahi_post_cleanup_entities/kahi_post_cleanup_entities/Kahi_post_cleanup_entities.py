@@ -52,6 +52,8 @@ class Kahi_post_cleanup_entities(KahiBase):
             collection.create_index("authors.id")
             collection.create_index("authors.affiliations.id")
             collection.create_index("groups.id")
+            if collection.name == "patents":
+                collection.create_index("applicants.id")
 
     def cleanup_author(self, author):
         """
@@ -71,6 +73,21 @@ class Kahi_post_cleanup_entities(KahiBase):
                 self.person.delete_one({"_id": author["_id"]})
             return 1
         return 0
+
+    @staticmethod
+    def _affiliation_references(collection, affiliation_id):
+        """Fields of an entity that point to an affiliation.
+
+        Patents also reference institutions as applicants; the branch is only
+        added there so works/events/projects need no extra index.
+        """
+        branches = [
+            {"authors.affiliations.id": affiliation_id},
+            {"groups.id": affiliation_id},
+        ]
+        if collection.name == "patents":
+            branches.append({"applicants.id": affiliation_id})
+        return branches
 
     def cleanup_affiliation(self, affiliation):
         """
@@ -92,10 +109,8 @@ class Kahi_post_cleanup_entities(KahiBase):
         if not referenced:
             referenced = any(
                 collection.count_documents(
-                    {"$or": [
-                        {"authors.affiliations.id": affiliation_id},
-                        {"groups.id": affiliation_id},
-                    ]}, limit=1,
+                    {"$or": self._affiliation_references(collection, affiliation_id)},
+                    limit=1,
                 )
                 for collection in self.entity_collections
             )

@@ -85,3 +85,15 @@ def test_affiliation_cleanup_dry_run_stops_without_deleting():
 
     assert removed == 1
     assert db.affiliations.count_documents({"_id": "orphan"}) == 1
+
+
+def test_affiliation_referenced_only_as_patent_applicant_survives():
+    db = mongomock.MongoClient().db
+    db.affiliations.insert_many([{"_id": "applicant"}, {"_id": "orphan"}])
+    db.patents.insert_one({"applicants": [{"id": "applicant", "name": "Universidad"}]})
+    db.works.insert_one({"applicants": [{"id": "orphan"}]})
+
+    removed = plugin(db, False).cleanup_affiliations_until_stable()
+
+    assert removed == 1
+    assert db.affiliations.distinct("_id") == ["applicant"]
