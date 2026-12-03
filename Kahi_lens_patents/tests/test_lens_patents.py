@@ -294,3 +294,102 @@ def test_merge_is_off_by_default_and_dry_run_deletes_nothing(monkeypatch):
     assert kahi.patents.count_documents({}) == 4
     assert sorted(doc["_id"] for doc in kahi.lens_patents_merges_dry_run.find()) == ["P2", "P3"]
     assert "lens_patents_merges" not in kahi.list_collection_names()
+
+
+def with_applicants(record, *names):
+    record["biblio"]["parties"]["applicants"] = [
+        {"residence": "CO", "extracted_name": {"value": name}} for name in names
+    ]
+    return record
+
+
+def institutions(kahi):
+    kahi.affiliations.insert_many([{
+        "_id": "00xc1d948", "names": [{"lang": "es", "name": "Universidad Industrial de Santander"}],
+        "types": [{"source": "ror", "type": "education"}],
+        "addresses": [{"country_code": "CO", "city": "Bucaramanga"}],
+    }, {
+        "_id": "05gsrh908", "names": [{"lang": "en", "name": "Ecopetrol (Colombia)"}],
+        "types": [{"source": "ror", "type": "company"}],
+        "addresses": [{"country_code": "CO", "city": "Bogotá"}],
+    }])
+
+
+def test_lens_adds_dates_jurisdiction_and_applicants_without_duplicates(monkeypatch):
+    record = with_applicants(
+        lens_record("010-1", "2022007666", "Maquina dispensadora de alimentos", year=2021),
+        "UNIV IND DE SANTANDER", "ECOPETROL SA", "DESCONOCIDA LTDA",
+    )
+    record["date_published"] = "2022-03-15"
+    patent = kahi_patent("P1", "Máquina dispensadora con inteligencia artificial")
+    patent["applicants"] = [{"id": "00xc1d948", "name": "Universidad Industrial de Santander",
+                             "types": [], "source": "minciencias", "provenance": "cvlac"}]
+    source = snapshot_doc("P1", "NC2022/0007666")
+    source.update({"date_filed": 1, "year_filed": 1970, "jurisdiction": None})
+    kahi, config = prepare(monkeypatch, [record], [patent], [source])
+    institutions(kahi)
+
+    Plugin(config).run()
+    result = kahi.patents.find_one({"_id": "P1"})
+
+    assert [(item["id"], item["provenance"]) for item in result["applicants"]] == [
+        ("00xc1d948", "cvlac"), ("05gsrh908", "lens")
+    ]
+    assert (result["date_filed"], result["year_filed"]) == (1609477200, 2021)
+    assert (result["date_published"], result["year_published"]) == (1647320400, 2022)
+    assert result["jurisdiction"] == "CO"
+
+    Plugin(config).run()
+    assert kahi.patents.find_one({"_id": "P1"}) == result
+
+
+def test_title_match_keeps_snapshot_filing_date_and_lost_match_clears_lens_values(monkeypatch):
+    record = with_applicants(
+        lens_record("010-1", "2022007666", "Maquina dispensadora de alimentos inteligente",
+                    year=2021),
+        "DESCONOCIDA LTDA",
+    )
+    patent = kahi_patent("P1", "Maquina dispensadora de alimentos inteligente")
+    source = snapshot_doc("P1", None, year=2021)
+    source.update({"date_filed": 1600000000, "year_filed": 2020, "jurisdiction": "CO"})
+    kahi, config = prepare(monkeypatch, [record], [patent], [source])
+
+    Plugin(config).run()
+    result = kahi.patents.find_one({"_id": "P1"})
+    audit = kahi.lens_patents_matches.find_one({"_id": "P1"})
+    assert audit["matched_by"] == "title_exact"
+    assert (result["date_filed"], result["year_filed"]) == (1600000000, 2020)
+    assert [(item["id"], item["name"]) for item in result["applicants"]] == [
+        (None, "DESCONOCIDA LTDA")
+    ]
+
+    kahi.patents.update_one({"_id": "P1"}, {"$set": {"titles": [
+        {"title": "Otra cosa sin relacion", "lang": "es", "source": "minciencias"}]}})
+    Plugin(config).run()
+    result = kahi.patents.find_one({"_id": "P1"})
+    assert result["applicants"] == [] and result["date_published"] is None
+    assert (result["date_filed"], result["jurisdiction"]) == (1600000000, "CO")
+
+
+def test_merge_documents_keeps_survivor_dates_and_unions_applicants():
+    survivor = {"_id": "A", "date_filed": None, "year_filed": None, "jurisdiction": None,
+                "applicants": [{"id": "x", "name": "X", "provenance": "cvlac"}]}
+    other = {"_id": "B", "date_filed": 10, "year_filed": 1970, "jurisdiction": "CO",
+             "date_published": 20, "year_published": 1970,
+             "applicants": [{"id": "x", "name": "X", "provenance": "gruplac"},
+                            {"id": None, "name": "Y", "provenance": "gruplac"}]}
+    merged = merge_documents(survivor, [other])
+    assert [item["provenance"] for item in merged["applicants"]] == ["cvlac", "gruplac"]
+    assert (merged["date_filed"], merged["year_filed"], merged["jurisdiction"]) == (10, 1970, "CO")
+    assert merged["date_published"] == 20
+
+
+def test_lens_applicant_who_is_an_inventor_is_a_person():
+    from kahi_impactu_utils.AffiliationNames import AffiliationNameResolver
+    from kahi_lens_patents.Kahi_lens_patents import lens_applicants
+    record = with_applicants(lens_record("010-1", "1", "Titulo", inventors=("VARGAS GUTIERREZ ALEJANDRO",)),
+                             "VARGAS GUTIERREZ ALEJANDRO")
+    entries = lens_applicants(record, AffiliationNameResolver([]), has_declared=False)
+    assert entries == [{"id": None, "name": "VARGAS GUTIERREZ ALEJANDRO",
+                        "types": [{"source": "lens", "type": "person"}],
+                        "source": "lens", "provenance": "lens"}]

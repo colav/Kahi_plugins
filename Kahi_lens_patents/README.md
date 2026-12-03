@@ -31,6 +31,12 @@ Each matched patent gets:
 - `external_ids`: `{provenance: lens, source: lens, id: <lens_id>}`
 - `external_urls`: `{provenance: lens, source: lens, url: https://www.lens.org/lens/patent/<lens_id>}`
 - `abstracts`: one entry per language, inverted index, `source: lens`
+- `date_published` / `year_published`: Lens publication date
+- `date_filed` / `year_filed`: Lens filing date when matched by `number` or
+  `family` (otherwise the MinCiencias date stays); `jurisdiction` when missing
+- `applicants`: Lens applicants resolved against `affiliations`
+  (`provenance: lens`), without repeating an institution MinCiencias declared;
+  unresolved Lens names only when the patent has no declared applicant
 - `updated`: `{source: lens, time}` (only when something changed)
 
 A patent that no longer matches loses its Lens entries. Every decision is
@@ -54,7 +60,7 @@ become one when there is hard evidence that they are the same patent:
 
 A title-only match with none of these stays apart. The survivor (matched by
 number or family, then most authors) absorbs authors, groups, identifiers,
-titles, types and ranking; the others are deleted and stored whole in
+titles, types, ranking and applicants (dates from the survivor); the others are deleted and stored whole in
 `lens_patents_merges` (`merged_into`, `evidence`, `document`), so a merge can be
 undone. `merge_dry_run: true` deletes nothing and writes
 `lens_patents_merges_dry_run`. Importing `minciencias_opendata_patents` again

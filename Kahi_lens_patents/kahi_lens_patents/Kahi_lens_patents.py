@@ -20,17 +20,24 @@ undone. ``merge_dry_run`` only writes ``lens_patents_merges_dry_run``.
 
 import re
 from collections import Counter, defaultdict
+from datetime import datetime
 from time import time
+from zoneinfo import ZoneInfo
 
 from kahi.KahiBase import KahiBase
 from kahi.progress import ProgressLogger
+from kahi_impactu_utils.AffiliationNames import (
+    AffiliationNameResolver, applicant_entries, merge_applicants, name_key,
+)
 from kahi_impactu_utils.String import text_to_inverted_index
 from pymongo import DeleteOne, MongoClient, UpdateOne
 
 from kahi_lens_patents.matching import LensIndex, country_code, match_patent
-from kahi_lens_patents.merging import choose_survivor, clusters, merge_documents
+from kahi_lens_patents.merging import HARD_RULES, choose_survivor, clusters, merge_documents
 
 LENS_URL = "https://www.lens.org/lens/patent/{}"
+BOGOTA = ZoneInfo("America/Bogota")
+SCALAR_FIELDS = ("date_filed", "year_filed", "date_published", "year_published", "jurisdiction")
 PATENT_FILTER = {"types": {"$elemMatch": {"source": "impactu", "type": "Patente"}}}
 MARKUP_RE = re.compile(
     r"</?(?:p|br|sub|sup|b|i|u|image|img|emi|chem|maths?|figref|tables?)\b[^>]*>",
@@ -88,8 +95,76 @@ def without_lens(items):
     return [item for item in items or [] if item.get("source") != "lens"]
 
 
-def desired_fields(patent, lens_id, record, now):
-    """Return the four arrays with the Lens entries of ``lens_id`` (or none)."""
+def lens_date(value):
+    """Epoch (Bogotá midnight) and year of a Lens ``YYYY-MM-DD`` date."""
+    match = re.match(r"\s*(\d{4})-(\d{2})-(\d{2})", str(value or ""))
+    if not match:
+        return None, None
+    try:
+        parsed = datetime(*(int(part) for part in match.groups()), tzinfo=BOGOTA)
+    except ValueError:
+        return None, None
+    return int(parsed.timestamp()), parsed.year
+
+
+def lens_applicants(record, resolver, has_declared):
+    """Lens applicants resolved against Kahi affiliations.
+
+    Lens names are abbreviated ("UNIV IND DE SANTANDER"), so an unresolved one
+    is added only when the patent has no declared applicant. An applicant who
+    is also an inventor of the record is a person.
+    """
+    parties = ((record or {}).get("biblio") or {}).get("parties") or {}
+    inventors = {
+        name_key((party.get("extracted_name") or {}).get("value"))
+        for party in parties.get("inventors") or []
+    }
+    declared = []
+    for party in parties.get("applicants") or []:
+        name = (party.get("extracted_name") or {}).get("value")
+        entry = {"name": name, "source": "lens", "provenance": "lens"}
+        if name_key(name) in inventors:
+            entry["type"] = "person"  # an inventor applying in their own name
+        declared.append(entry)
+    entries = applicant_entries(declared, resolver)
+    return [entry for entry in entries if entry.get("id")] if has_declared else entries
+
+
+def scalar_fields(patent, source, record, matched_by):
+    """Dates and jurisdiction after the Lens enrichment.
+
+    ``date_published``/``year_published`` come only from Lens. The Lens filing
+    date wins when the match is by number or family; otherwise the snapshot
+    value stays (a snapshot without the field, published before Yuku v7, leaves
+    the patent value as it is). A missing jurisdiction is taken from Lens.
+    """
+    fields = {}
+    fields["date_published"], fields["year_published"] = (
+        lens_date(record.get("date_published")) if record else (None, None)
+    )
+    source = source or {}
+    filed = (None, None)
+    if record and matched_by in HARD_RULES:
+        application = (record.get("biblio") or {}).get("application_reference") or {}
+        filed = lens_date(application.get("date"))
+    if filed[0] is not None:
+        fields["date_filed"], fields["year_filed"] = filed
+    elif "date_filed" in source:
+        fields["date_filed"] = source.get("date_filed")
+        fields["year_filed"] = source.get("year_filed")
+    else:
+        fields["date_filed"] = patent.get("date_filed")
+        fields["year_filed"] = patent.get("year_filed")
+    base = source.get("jurisdiction") if "jurisdiction" in source else patent.get("jurisdiction")
+    fields["jurisdiction"] = base or ((record or {}).get("jurisdiction") or None)
+    return fields
+
+
+def desired_fields(patent, lens_id, record, now, matched_by=None, source=None, resolver=None):
+    """Lens entries of ``lens_id`` (or none) in the arrays, applicants and dates.
+
+    Returns ``None`` when the patent already has them.
+    """
     external_ids = without_lens(patent.get("external_ids"))
     external_urls = without_lens(patent.get("external_urls"))
     abstracts = without_lens(patent.get("abstracts"))
@@ -100,12 +175,22 @@ def desired_fields(patent, lens_id, record, now):
             {"provenance": "lens", "source": "lens", "url": LENS_URL.format(lens_id)}
         )
         abstracts.extend(lens_abstracts(record))
+    declared = without_lens(patent.get("applicants"))
+    from_lens = (
+        lens_applicants(record, resolver, bool(declared))
+        if lens_id and resolver is not None else []
+    )
     fields = {
         "external_ids": external_ids,
         "external_urls": external_urls,
         "abstracts": abstracts,
+        "applicants": merge_applicants(declared, from_lens),
+        **scalar_fields(patent, source, record if lens_id else None, matched_by),
     }
-    current = {field: patent.get(field) or [] for field in fields}
+    current = {
+        field: patent.get(field) if field in SCALAR_FIELDS else patent.get(field) or []
+        for field in fields
+    }
     if fields == current:
         return None
     if lens_id:
@@ -169,14 +254,17 @@ class Kahi_lens_patents(KahiBase):
 
         projection = {
             "titles": 1, "authors.full_name": 1, "external_ids": 1,
-            "external_urls": 1, "abstracts": 1, "updated": 1,
+            "external_urls": 1, "abstracts": 1, "updated": 1, "applicants": 1,
+            **{field: 1 for field in SCALAR_FIELDS},
         }
+        resolver = AffiliationNameResolver.from_collection(self.db["affiliations"])
         patents = list(self.collection.find(PATENT_FILTER, projection))
         sources = {
             doc["_id"]: doc
             for doc in snapshot.find(
                 {"_id": {"$in": [patent["_id"] for patent in patents]}},
-                {"source_metadata.occurrences.metadata": 1, "authors.id": 1},
+                {"source_metadata.occurrences.metadata": 1, "authors.id": 1,
+                 "date_filed": 1, "year_filed": 1, "jurisdiction": 1},
             )
         }
         progress = ProgressLogger("lens_patents:match", total=len(patents)).start(
@@ -196,7 +284,10 @@ class Kahi_lens_patents(KahiBase):
                 "in_snapshot": patent["_id"] in sources,
                 "run_at": now,
             })
-            fields = desired_fields(patent, lens_id, record, now)
+            fields = desired_fields(
+                patent, lens_id, record, now, matched_by=result.get("matched_by"),
+                source=sources.get(patent["_id"]), resolver=resolver,
+            )
             if fields is None:
                 outcome = "existentes" if lens_id else "omitidos"
             else:

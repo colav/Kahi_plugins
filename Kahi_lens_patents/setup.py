@@ -80,8 +80,8 @@ def main():
         # Dependent packages (distributions)
         # put you packages here
         install_requires=[
-            'kahi>=0.1.5',
-            'kahi_impactu_utils>=0.1.6',
+            'kahi>=0.1.8',
+            'kahi_impactu_utils>=0.1.12',
             'pymongo',
             'rapidfuzz',
             'unidecode',

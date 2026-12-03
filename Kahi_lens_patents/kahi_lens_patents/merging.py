@@ -13,6 +13,8 @@ module asks for hard evidence:
 
 from collections import defaultdict
 
+from kahi_impactu_utils.AffiliationNames import merge_applicants
+
 from kahi_lens_patents.matching import normalize_text
 
 HARD_RULES = ("number", "family")
@@ -163,4 +165,29 @@ def merge_documents(survivor, others):
         "groups": _unique(gather("groups"), lambda item: item.get("id") or item.get("name")),
         "ranking": _unique(gather("ranking"), repr),
         "updated": _unique(gather("updated"), lambda item: item.get("source")),
+        "applicants": merge_applicants(*(document.get("applicants") for document in documents)),
+        **_scalars(documents),
     }
+
+
+def _scalars(documents):
+    """The survivor's dates and jurisdiction; missing ones from the others.
+
+    The filing date travels with its year: the earliest one when the survivor
+    has none.
+    """
+    survivor = documents[0]
+    output = {}
+    if survivor.get("date_filed") is not None:
+        output["date_filed"], output["year_filed"] = survivor["date_filed"], survivor.get("year_filed")
+    else:
+        dated = [doc for doc in documents if doc.get("date_filed") is not None]
+        first = min(dated, key=lambda doc: doc["date_filed"]) if dated else survivor
+        output["date_filed"], output["year_filed"] = first.get("date_filed"), first.get("year_filed")
+    for pair in (("date_published", "year_published"),):
+        first = next((doc for doc in documents if doc.get(pair[0]) is not None), survivor)
+        output[pair[0]], output[pair[1]] = first.get(pair[0]), first.get(pair[1])
+    output["jurisdiction"] = next(
+        (doc["jurisdiction"] for doc in documents if doc.get("jurisdiction")), None
+    )
+    return output
