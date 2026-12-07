@@ -52,6 +52,8 @@ class Kahi_post_cleanup_entities(KahiBase):
             collection.create_index("authors.id")
             collection.create_index("authors.affiliations.id")
             collection.create_index("groups.id")
+            if collection.name == "patents":
+                collection.create_index("applicants.id")
 
     def cleanup_author(self, author):
         """
@@ -71,6 +73,21 @@ class Kahi_post_cleanup_entities(KahiBase):
                 self.person.delete_one({"_id": author["_id"]})
             return 1
         return 0
+
+    @staticmethod
+    def _affiliation_references(collection, affiliation_id):
+        """Fields of an entity that point to an affiliation.
+
+        Patents also reference institutions as applicants; the branch is only
+        added there so works/events/projects need no extra index.
+        """
+        branches = [
+            {"authors.affiliations.id": affiliation_id},
+            {"groups.id": affiliation_id},
+        ]
+        if collection.name == "patents":
+            branches.append({"applicants.id": affiliation_id})
+        return branches
 
     def cleanup_affiliation(self, affiliation):
         """
@@ -92,10 +109,8 @@ class Kahi_post_cleanup_entities(KahiBase):
         if not referenced:
             referenced = any(
                 collection.count_documents(
-                    {"$or": [
-                        {"authors.affiliations.id": affiliation_id},
-                        {"groups.id": affiliation_id},
-                    ]}, limit=1,
+                    {"$or": self._affiliation_references(collection, affiliation_id)},
+                    limit=1,
                 )
                 for collection in self.entity_collections
             )
@@ -104,6 +119,36 @@ class Kahi_post_cleanup_entities(KahiBase):
                 self.affiliations.delete_one({"_id": affiliation_id})
             return 1
         return 0
+
+    def cleanup_affiliations_until_stable(self):
+        """Remove orphan affiliations until no deletion exposes a new orphan."""
+        total_removed = 0
+        round_number = 0
+        while True:
+            round_number += 1
+            affiliations = self.affiliations.find({}, {"_id": 1})
+            out = Parallel(
+                n_jobs=self.n_jobs,
+                verbose=self.verbose,
+                backend="threading", pre_dispatch="2*n_jobs",
+                return_as="generator_unordered",
+            )(
+                delayed(self.cleanup_affiliation)(affiliation)
+                for affiliation in affiliations
+            )
+            removed = sum(out)
+            total_removed += removed
+            print(
+                "INFO: {} {} affiliations in cleanup round {}".format(
+                    "Would remove" if self.dry_run else "Removed",
+                    removed,
+                    round_number,
+                )
+            )
+            # A dry run does not change the graph, so another round would
+            # necessarily report the same candidates forever.
+            if self.dry_run or removed == 0:
+                return total_removed
 
     def run(self):
         """
@@ -122,16 +167,7 @@ class Kahi_post_cleanup_entities(KahiBase):
         print("INFO: {} {} authors".format(
             "Would remove" if self.dry_run else "Removed", sum(out)))
 
-        affiliations = self.affiliations.find({}, {"_id": 1})
-        out = Parallel(
-            n_jobs=self.n_jobs,
-            verbose=self.verbose,
-            backend="threading", pre_dispatch="2*n_jobs",
-            return_as="generator_unordered")(
-            delayed(self.cleanup_affiliation)(
-                affiliation
-            ) for affiliation in affiliations
-        )
-        print("INFO: {} {} affiliations".format(
-            "Would remove" if self.dry_run else "Removed", sum(out)))
+        removed = self.cleanup_affiliations_until_stable()
+        print("INFO: {} {} affiliations in total".format(
+            "Would remove" if self.dry_run else "Removed", removed))
         return 0

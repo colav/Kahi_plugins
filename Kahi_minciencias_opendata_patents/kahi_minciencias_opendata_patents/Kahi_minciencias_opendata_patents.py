@@ -1,10 +1,16 @@
 """Import the audited ScienTI patents snapshot into Kahi."""
 
 from copy import deepcopy
+from difflib import SequenceMatcher
 import re
 from time import time
+from unicodedata import normalize as unicode_normalize
 
 from kahi.KahiBase import KahiBase
+from kahi_impactu_utils.AffiliationNames import (
+    AffiliationNameResolver, applicant_entries, merge_applicants,
+)
+from kahi_impactu_utils.Mongo import order_document
 from pymongo import MongoClient, ReplaceOne, TEXT
 
 
@@ -16,6 +22,10 @@ PATENT_FIELDS = {
     "titles", "updated", "types", "external_ids", "external_urls",
     "author_count", "authors", "ranking", "groups",
 }
+# Published by Yuku since scienti-entity-normalizer-v7; optional so that older
+# snapshots keep importing (their patents get the empty template values).
+PATENT_CONTRACT_FIELDS = {"applicants", "date_filed", "year_filed", "jurisdiction"}
+PATENT_SCALAR_FIELDS = ("date_filed", "year_filed", "jurisdiction")
 SOURCE_ONLY_FIELDS = {"source_metadata"}
 LIST_FIELDS = {
     "titles", "updated", "types", "external_ids", "external_urls", "ranking",
@@ -29,10 +39,44 @@ def append_unique(values, item):
         values.append(deepcopy(item))
 
 
+def normalized_name(value):
+    value = unicode_normalize("NFKD", str(value or ""))
+    value = "".join(char for char in value if not 0x300 <= ord(char) <= 0x36F)
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", value.lower()).split())
+
+
+def strict_name_match(left, right):
+    left = normalized_name(left)
+    right = normalized_name(right)
+    if not left or not right:
+        return False, 0.0
+    ratio = SequenceMatcher(None, left, right).ratio()
+    sorted_ratio = SequenceMatcher(
+        None, " ".join(sorted(left.split())), " ".join(sorted(right.split()))
+    ).ratio()
+    return left == right or ratio >= 0.94 or sorted_ratio >= 0.96, max(
+        ratio, sorted_ratio
+    )
+
+
 class Kahi_minciencias_opendata_patents(KahiBase):
     """Consume only the patents member of an audited six-entity release."""
 
     def __init__(self, config):
+        source_config = config["minciencias_opendata_patents"]
+        self.source_mode = str(source_config.get("source_mode", "snapshot"))
+        if self.source_mode == "legacy":
+            from kahi_minciencias_opendata_patents.legacy import (
+                Kahi_minciencias_opendata_patents as LegacyReader,
+            )
+            legacy_config = deepcopy(config)
+            legacy_config["minciencias_opendata_patents"].setdefault(
+                "collection_name", "gruplac_production_data"
+            )
+            self._legacy = LegacyReader(legacy_config)
+            return
+        if self.source_mode != "snapshot":
+            raise ValueError("source_mode must be 'snapshot' or 'legacy'")
         self.config = config
         self.client = MongoClient(config["database_url"])
         self.db = self.client[config["database_name"]]
@@ -42,12 +86,14 @@ class Kahi_minciencias_opendata_patents(KahiBase):
         self.collection.create_index([("titles.title", TEXT)])
         self.collection.create_index("external_ids.id")
 
-        source_config = config["minciencias_opendata_patents"]
         forbidden = {
-            "source_mode", "task", "insert_all", "thresholds", "num_jobs",
+            "task", "insert_all", "thresholds", "num_jobs",
             "es_index", "es_url", "es_user", "es_password",
         }
-        legacy = sorted(forbidden.intersection(source_config))
+        legacy = sorted(
+            key for key in forbidden
+            if key in source_config and source_config[key] is not None
+        )
         if legacy:
             raise ValueError(
                 "legacy patent options are no longer supported: {}".format(
@@ -66,6 +112,7 @@ class Kahi_minciencias_opendata_patents(KahiBase):
         )]
         self._configure_snapshot(source_config)
         self.run_id = "patents:{}".format(self.release_name)
+        self.names = None
 
     def _configure_snapshot(self, source_config):
         release_name = str(source_config.get("release_name") or "")
@@ -114,7 +161,9 @@ class Kahi_minciencias_opendata_patents(KahiBase):
         fields = set(document)
         if (
             PATENT_FIELDS - fields
-            or fields - ({"_id"} | PATENT_FIELDS | SOURCE_ONLY_FIELDS)
+            or fields - (
+                {"_id"} | PATENT_FIELDS | PATENT_CONTRACT_FIELDS | SOURCE_ONLY_FIELDS
+            )
         ):
             raise RuntimeError("patent snapshot does not follow the Kahi schema")
 
@@ -151,24 +200,59 @@ class Kahi_minciencias_opendata_patents(KahiBase):
             and COD_RH_RE.fullmatch(str(item.get("id", {}).get("COD_RH") or ""))
         }
 
+    @staticmethod
+    def _resolve_duplicate_person(code, candidates, source_names):
+        matches = []
+        for person in candidates:
+            variants = [person.get("full_name", ""), *person.get("aliases", [])]
+            scores = [
+                score
+                for source_name in source_names
+                for variant in variants
+                for accepted, score in [strict_name_match(source_name, variant)]
+                if accepted
+            ]
+            if scores:
+                matches.append((max(scores), str(person["_id"]), person))
+        matches.sort(key=lambda item: (-item[0], item[1]))
+        if not matches or (len(matches) > 1 and matches[0][0] == matches[1][0]):
+            raise RuntimeError(
+                "COD_RH {} does not resolve to one name-compatible Kahi person".format(
+                    code
+                )
+            )
+        return matches[0][2]
+
     def _reference_maps(self, batch):
         author_codes = set()
+        author_names = {}
         group_codes = set()
         for document in batch:
             self._validate_document(document)
             authors, groups = self._source_codes(document)
             author_codes.update(authors)
+            for author in document.get("authors", []):
+                code = str(author.get("id") or "")
+                name = str(author.get("full_name") or "").strip()
+                if code and name:
+                    author_names.setdefault(code, set()).add(name)
             group_codes.update(groups)
 
-        people = {}
+        candidates = {}
         for person in self.db["person"].find(
             {"external_ids.id.COD_RH": {"$in": list(author_codes)}},
-            {"full_name": 1, "affiliations": 1, "external_ids": 1},
+            {"full_name": 1, "aliases": 1, "affiliations": 1, "external_ids": 1},
         ):
             for code in self._person_codes(person).intersection(author_codes):
-                if code in people and people[code]["_id"] != person["_id"]:
-                    raise RuntimeError("a COD_RH resolves to multiple Kahi people")
-                people[code] = person
+                candidates.setdefault(code, {})[person["_id"]] = person
+        people = {}
+        for code, documents in candidates.items():
+            options = list(documents.values())
+            people[code] = options[0] if len(options) == 1 else (
+                self._resolve_duplicate_person(
+                    code, options, author_names.get(code, set())
+                )
+            )
         missing_people = sorted(author_codes - set(people))
         if missing_people:
             raise RuntimeError(
@@ -222,6 +306,14 @@ class Kahi_minciencias_opendata_patents(KahiBase):
             "types": deepcopy(group.get("types", [])),
         }
 
+    @staticmethod
+    def _named_affiliation(affiliation, person=None):
+        if person:
+            for item in person.get("affiliations", []):
+                if item.get("id") == affiliation["id"]:
+                    return deepcopy(item)
+        return deepcopy(affiliation)
+
     def _resolve_author(self, source, people, groups):
         code = str(source.get("id") or "")
         person = people.get(code) if code else None
@@ -238,10 +330,23 @@ class Kahi_minciencias_opendata_patents(KahiBase):
                 append_unique(
                     output["affiliations"], self._group_affiliation(group, person)
                 )
+            elif evidence.get("name") and self.names is not None:
+                # Declared institution (CvLAC "Institución"): kept only when it
+                # resolves to one affiliation, never created from the name.
+                for affiliation in self.names.resolve(evidence["name"]).affiliations:
+                    append_unique(
+                        output["affiliations"],
+                        self._named_affiliation(affiliation, person),
+                    )
         return output
 
     def _patent(self, source, people, groups):
-        output = {field: deepcopy(source[field]) for field in PATENT_FIELDS}
+        # Fields the snapshot does not carry (abstracts and topics, filled
+        # later by Lens and postcalculations) start from the empty template.
+        output = {
+            field: deepcopy(source[field]) if field in source else empty
+            for field, empty in self.empty_patent().items()
+        }
         output["_id"] = source["_id"]
         output["authors"] = [
             self._resolve_author(author, people, groups)
@@ -257,6 +362,10 @@ class Kahi_minciencias_opendata_patents(KahiBase):
             }
             for group in source.get("groups", [])
         ]
+        output["applicants"] = (
+            applicant_entries(source.get("applicants"), self.names)
+            if self.names is not None else []
+        )
         return output
 
     @staticmethod
@@ -294,7 +403,13 @@ class Kahi_minciencias_opendata_patents(KahiBase):
                 groups_output.append(deepcopy(group))
                 group_ids.add(group.get("id"))
         output["author_count"] = len(authors)
-        return output
+        output["applicants"] = merge_applicants(
+            output.get("applicants"), incoming.get("applicants")
+        )
+        for field in PATENT_SCALAR_FIELDS:
+            if output.get(field) is None:
+                output[field] = incoming.get(field)
+        return order_document(output, self.empty_patent())
 
     @staticmethod
     def _bulk_replace(collection, documents):
@@ -323,6 +438,8 @@ class Kahi_minciencias_opendata_patents(KahiBase):
         self._bulk_replace(self.collection, output)
 
     def process_snapshot(self, previous):
+        if self.names is None:
+            self.names = AffiliationNameResolver.from_collection(self.db["affiliations"])
         counters = deepcopy(previous.get("counters") or {
             "processed": 0, "inserted": 0, "updated": 0,
         })
@@ -359,6 +476,8 @@ class Kahi_minciencias_opendata_patents(KahiBase):
         return counters
 
     def run(self):
+        if self.source_mode == "legacy":
+            return self._legacy.run()
         previous = self.runs.find_one({"_id": self.run_id}) or {}
         identity = {
             "contract_version": CONTRACT_VERSION,
