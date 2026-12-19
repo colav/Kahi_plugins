@@ -364,6 +364,10 @@ def process_one_insert(scholar_reg, db, collection, empty_work, es_handler,
 
     # search authors and affiliations in db
     for i, author in enumerate(entry["authors"]):
+        if author.get("id") == "":
+            author.pop("external_ids", None)
+            continue
+
         author_db = None
         for ext in author["external_ids"]:
             author_db = db["person"].find_one({"external_ids.id": ext["id"]})

@@ -2,6 +2,39 @@ from thefuzz import fuzz
 from kahi_impactu_utils.Utils import lang_poll, doi_processor, normalize_publication_year
 from time import time
 from kahi_impactu_utils.String import text_to_inverted_index, normalize_dashes
+from pybtex.database import parse_string
+from pybtex.exceptions import PybtexError
+
+
+def extract_bibtex_authors(bibtex):
+    """Extract author names from a single BibTeX record."""
+    if not isinstance(bibtex, str) or not bibtex.strip():
+        return []
+
+    try:
+        bibliography = parse_string(bibtex, "bibtex")
+    except PybtexError:
+        return []
+
+    if len(bibliography.entries) != 1:
+        return []
+
+    entry = next(iter(bibliography.entries.values()))
+    authors = []
+
+    for person in entry.persons.get("author", []):
+        full_name = " ".join(
+            person.first_names
+            + person.middle_names
+            + person.prelast_names
+            + person.last_names
+            + person.lineage_names
+        ).strip()
+
+        if full_name and full_name.lower() != "others":
+            authors.append(full_name)
+
+    return authors
 
 
 def parse_scholar(
@@ -125,7 +158,7 @@ def parse_scholar(
     full_name_list = []
     if include_authors and isinstance(reg.get("author"), str):
         for author in reg["author"].strip().split(" and "):
-            if "others" in author:
+            if not author.strip() or "others" in author:
                 continue
             author_entry = {}
             names_list = author.split(", ")
@@ -141,6 +174,16 @@ def parse_scholar(
             author_entry["external_ids"] = []
             entry["authors"].append(author_entry)
             full_name_list.append(full_name)
+
+    if include_authors and not full_name_list:
+        for author in extract_bibtex_authors(reg.get("bibtex")):
+            entry["authors"].append({
+                "id": "",
+                "full_name": normalize_dashes(author),
+                "affiliations": [],
+                "external_ids": [],
+            })
+
     if include_authors and isinstance(reg.get("profiles"), dict):
         if reg["profiles"]:
             for name in reg["profiles"].keys():
