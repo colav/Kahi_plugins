@@ -1,5 +1,6 @@
 from copy import deepcopy
 import importlib
+from pathlib import Path
 
 import mongomock
 from pandas import DataFrame
@@ -40,7 +41,7 @@ def test_person_without_unit_fields_is_inserted_with_parent():
     assert 2024 in person['affiliations'][0]['years']
 
 
-def test_optional_excel_columns_are_filled_without_relaxing_other_requirements(monkeypatch):
+def test_optional_excel_columns_are_filled_without_relaxing_other_requirements(monkeypatch: pytest.MonkeyPatch):
     plugin = instance([staff_record()])
     plugin.staff_required_columns = list(staff_record()) + sorted(module.STAFF_UNIT_COLUMNS)
     monkeypatch.setattr(module, 'read_excel', lambda *args, **kwargs: DataFrame([staff_record()]))
@@ -93,7 +94,7 @@ def test_missing_unit_placeholders_do_not_generate_phantom_ids():
     assert module.staff_department_id('institution', record) == ''
 
 
-def test_real_excel_without_unit_columns_can_be_loaded(tmp_path):
+def test_real_excel_without_unit_columns_can_be_loaded(tmp_path: Path):
     plugin = instance([staff_record()])
     plugin.staff_required_columns = list(staff_record()) + sorted(module.STAFF_UNIT_COLUMNS)
     excel = tmp_path / 'staff_without_units.xlsx'
@@ -101,3 +102,20 @@ def test_real_excel_without_unit_columns_can_be_loaded(tmp_path):
     loaded = plugin._load_staff_data({'staff_file_path': str(excel)}, 'institution')
     assert loaded.iloc[0]['identificación'] == '123'
     assert all(loaded.iloc[0][col] == '' for col in module.STAFF_UNIT_COLUMNS)
+
+
+def test_staff_skips_missing_identification():
+    records = [
+        staff_record(**{"identificación": ""}),
+        staff_record(**{"identificación": "   "}),
+        staff_record(**{"identificación": "123"}),
+    ]
+
+    plugin = instance(records)
+    plugin.cedula_dep = {"": "", "   ": "", "123": ""}
+
+    plugin.process_staff()
+
+    assert plugin.collection.count_documents({}) == 1
+    person = plugin.collection.find_one()
+    assert person["full_name"] == "Ana Perez"

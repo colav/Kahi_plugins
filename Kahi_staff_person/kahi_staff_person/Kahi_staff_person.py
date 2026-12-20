@@ -524,6 +524,9 @@ class Kahi_staff_person(KahiBase):
                 (n.get("name") for n in self.staff_reg.get("names", [])), "")))
         # Iterate over the unique identifiers
         for idx in list(self.cedula_dep.keys()):
+            if not has_text(idx):
+                progress.step("omitidos_sin_identificacion")
+                continue
             # Get the current year
             current_year = datetime.now(timezone.utc).year
             # Check if the person is already in the database
